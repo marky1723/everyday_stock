@@ -34,32 +34,31 @@ headers = {
 
 def fetch_stocks(sosok, market, limit=10):
     stocks = []
-    url = f"https://finance.naver.com/sise/sise_rise.naver?sosok={sosok}"
+    url = f"https://m.stock.naver.com/api/stocks/up/{market}?page=1&pageSize=100"
     resp = requests.get(url, headers=headers, timeout=10)
-    soup = BeautifulSoup(resp.text, 'html.parser')
-    table = soup.find('table', class_='type_2')
-    if not table:
-        print(f"{market} 테이블 없음")
+    if not resp.ok:
+        print(f"{market} API 오류: {resp.status_code}")
         return []
-    for row in table.find_all('tr'):
-        cols = row.find_all('td')
-        if len(cols) >= 6:
-            try:
-                name_tag = cols[1].find('a')
-                if not name_tag: continue
-                name = name_tag.text.strip()
-                code = name_tag['href'].split('code=')[-1] if 'code=' in name_tag.get('href','') else ''
-                price = int(re.sub(r'[^\d]', '', cols[2].text) or 0)
-                change_raw = cols[3].text.strip()
-                is_upper = '상한가' in change_raw
-                change_amt = int(re.sub(r'[^\d,]', '', change_raw).replace(',','') or 0)
-                change_rate = cols[4].text.strip()
-                volume = int(re.sub(r'[^\d]', '', cols[5].text) or 0)
-                if name and price:
-                    stocks.append({'name': name, 'code': code, 'price': price,
-                        'change_amt': change_amt, 'change_rate': change_rate,
-                        'volume': volume, 'market': market, 'is_upper': is_upper})
-            except: pass
+    for s in resp.json().get('stocks', []):
+        if s.get('stockEndType') != 'stock':
+            continue
+        try:
+            name = (s.get('stockName') or '').strip()
+            code = (s.get('itemCode') or '').strip()
+            price = int(re.sub(r'[^\d]', '', str(s.get('closePrice') or 0)) or 0)
+            change_amt = int(re.sub(r'[^\d]', '', str(s.get('compareToPreviousClosePrice') or 0)) or 0)
+            ratio_raw = str(s.get('fluctuationsRatio') or '0').replace('+', '').strip()
+            ratio_f = float(ratio_raw or 0)
+            change_rate = f"+{ratio_raw}%" if ratio_f > 0 else f"{ratio_raw}%"
+            cp = s.get('compareToPreviousPrice') or {}
+            is_upper = cp.get('code') == '1' or (29.5 <= ratio_f <= 30.5)
+            volume = int(re.sub(r'[^\d]', '', str(s.get('accumulatedTradingVolume') or 0)) or 0)
+            if name and price:
+                stocks.append({'name': name, 'code': code, 'price': price,
+                    'change_amt': change_amt, 'change_rate': change_rate,
+                    'volume': volume, 'market': market, 'is_upper': is_upper})
+        except Exception:
+            pass
     stocks.sort(key=lambda s: float(s['change_rate'].replace('%','').replace('+','').strip() or 0), reverse=True)
     print(f"{market} {len(stocks[:limit])}개 수집")
     return stocks[:limit]
@@ -91,61 +90,32 @@ def make_table(rows):
 
 def get_stock_news(code, name, max_items=2):
     try:
-        r = requests.get(f"https://finance.naver.com/item/news_news.naver?code={code}&page=1", headers=headers, timeout=5)
-        soup = BeautifulSoup(r.text, 'html.parser')
+        r = requests.get(f"https://m.stock.naver.com/api/news/stock/{code}?page=1&pageSize={max_items}", headers=headers, timeout=5)
+        payload = r.json()
+        items = payload[0].get('items', []) if isinstance(payload, list) and payload else (payload.get('items', []) if isinstance(payload, dict) else [])
         news_list = []
-        for row in soup.select('table.type5 tr'):
-            a = row.find('a')
-            td_date = row.find('td', class_='date')
-            if a and td_date and a.get('href'):
-                title = a.text.strip()
-                href = a['href']
-                # 절대경로로 변환
-                if href.startswith('http'):
-                    url = href
-                elif href.startswith('/'):
-                    url = 'https://finance.naver.com' + href
-                else:
-                    continue
-                if title:
-                    news_list.append({'title': title, 'url': url, 'date': td_date.text.strip(), 'stock': name})
-            if len(news_list) >= max_items: break
+        for it in items[:max_items]:
+            title = (it.get('titleFull') or it.get('title') or '').strip()
+            url = it.get('mobileNewsUrl') or ''
+            dt = str(it.get('datetime') or '')
+            date_str = f"{dt[4:6]}.{dt[6:8]}" if len(dt) >= 8 else ''
+            if title and url:
+                news_list.append({'title': title, 'url': url, 'date': date_str, 'stock': name})
         return news_list
-    except: return []
+    except Exception:
+        return []
 
 def get_economy_news(max_items=8):
     try:
-        r = requests.get("https://finance.naver.com/news/mainnews.naver", headers=headers, timeout=5)
-        soup = BeautifulSoup(r.text, 'html.parser')
+        r = requests.get(f"https://m.stock.naver.com/api/news/list?category=mainnews&page=1&pageSize={max_items}", headers=headers, timeout=5)
         news_list = []
-        for a in soup.select('ul.newsList li a'):
-            title = a.text.strip()
-            href = a.get('href','')
-            if not title or not href: continue
-            if href.startswith('http'):
-                url = href
-            elif href.startswith('/'):
-                url = 'https://finance.naver.com' + href
-            else:
-                continue
-            news_list.append({'title': title, 'url': url})
-            if len(news_list) >= max_items: break
-        # 못 가져오면 다른 방법 시도
-        if not news_list:
-            r2 = requests.get("https://finance.naver.com/news/news_list.naver?mode=LSS2D&section_id=101&section_id2=258", headers=headers, timeout=5)
-            soup2 = BeautifulSoup(r2.text, 'html.parser')
-            for a in soup2.select('dd.articleSubject a'):
-                title = a.text.strip()
-                href = a.get('href','')
-                if not title or not href: continue
-                if href.startswith('http'):
-                    url = href
-                elif href.startswith('/'):
-                    url = 'https://finance.naver.com' + href
-                else:
-                    continue
+        for it in r.json()[:max_items]:
+            title = (it.get('tit') or '').strip()
+            oid = it.get('oid') or ''
+            aid = it.get('aid') or ''
+            url = f"https://n.news.naver.com/mnews/article/{oid}/{aid}" if (oid and aid) else ''
+            if title and url:
                 news_list.append({'title': title, 'url': url})
-                if len(news_list) >= max_items: break
         return news_list
     except: return []
 
